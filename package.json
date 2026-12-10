@@ -1,6 +1,6 @@
 {
   "name": "@moneypulse/node",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "Official Money-Pulse SDK for Node.js / TypeScript",
   "license": "MIT",
   "type": "module",
@@ -16,14 +16,17 @@
   },
   "files": [
     "dist",
-    "README.md"
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
   ],
   "engines": {
     "node": ">=18"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json && tsc -p tsconfig.cjs.json && mv dist/cjs-tmp/index.js dist/index.cjs && rm -rf dist/cjs-tmp",
-    "test": "node --test"
+    "build": "rm -rf dist && tsc -p tsconfig.json && tsc -p tsconfig.cjs.json && mv dist/cjs-tmp/index.js dist/index.cjs && rm -rf dist/cjs-tmp",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "prepublishOnly": "npm test"
   },
   "keywords": [
     "money-pulse",
@@ -33,9 +36,16 @@
     "payouts"
   ],
   "homepage": "https://docs.money-pulse.org",
-  "repository": "https://github.com/Nocyl/money-pulse-node",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Nocyl/money-pulse-node.git"
+  },
   "devDependencies": {
-    "typescript": "^5.4.0",
-    "@types/node": "^20.0.0"
-  }
+    "@types/node": "^20.19.0",
+    "typescript": "^5.9.3"
+  },
+  "bugs": {
+    "url": "https://github.com/Nocyl/money-pulse-node/issues"
+  },
+  "sideEffects": false
 }

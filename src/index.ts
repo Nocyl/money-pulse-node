@@ -1,8 +1,16 @@
 /**
  * @moneypulse/node — Official Money-Pulse SDK
  * Zero runtime deps — uses native fetch (Node 18+).
+ *
+ * Serveur uniquement : ce client s'authentifie avec votre clé SECRÈTE
+ * (mp_live_sk_… / mp_test_sk_…). Ne l'utilisez jamais dans un navigateur ni
+ * dans une application mobile. Pour encaisser depuis une page web, créez une
+ * session de paiement côté serveur (`checkoutSessions.create`) et redirigez
+ * l'acheteur vers `session.url`.
  */
 import * as crypto from 'node:crypto';
+
+export const SDK_VERSION = '2.2.0';
 
 export type Environment = 'sandbox' | 'production';
 
@@ -11,7 +19,10 @@ export interface MoneyPulseConfig {
   environment?: Environment;
   baseUrl?: string;
   timeoutMs?: number;
+  /** Nouvelles tentatives sur erreur réseau ou 5xx (lectures, et écritures portant une clé d'idempotence). */
   maxRetries?: number;
+  /** Délai de base entre deux tentatives, doublé à chaque essai (défaut 2000 ms, plafonné à 10 s). */
+  retryDelayMs?: number;
 }
 
 export class MoneyPulseError extends Error {
@@ -27,15 +38,19 @@ export class MoneyPulseError extends Error {
 }
 
 export class AuthenticationError extends MoneyPulseError {
-  constructor(m: string, r?: unknown) { super(m, 401, 'authentication_error', r); this.name = 'AuthenticationError'; }
+  constructor(m: string, r?: unknown, code: string = 'authentication_error') { super(m, 401, code, r); this.name = 'AuthenticationError'; }
 }
 
 export class ValidationError extends MoneyPulseError {
-  constructor(m: string, r?: unknown) { super(m, 400, 'validation_error', r); this.name = 'ValidationError'; }
+  constructor(m: string, r?: unknown, code: string = 'validation_error') { super(m, 400, code, r); this.name = 'ValidationError'; }
 }
 
 export class RateLimitError extends MoneyPulseError {
   constructor(m: string, r?: unknown) { super(m, 429, 'rate_limited', r); this.name = 'RateLimitError'; }
+}
+
+export class PermissionError extends MoneyPulseError {
+  constructor(m: string, code?: string, r?: unknown) { super(m, 403, code ?? 'permission_denied', r); this.name = 'PermissionError'; }
 }
 
 export class NetworkError extends MoneyPulseError {
@@ -125,13 +140,58 @@ export interface BillingUsageInput {
   description?: string;
 }
 
+export interface RefundCreateInput {
+  /** Identifiant de la transaction à rembourser (champ lu par l'API). */
+  paymentId?: string;
+  /** @deprecated Alias de `paymentId`, conservé pour compatibilité. */
+  transactionId?: string;
+  amount?: number;
+  reason?: string;
+}
+
+/**
+ * Session de paiement hébergée (POST /checkout-sessions, clé secrète). Le
+ * montant, la devise et la référence restent sur le serveur : l'adresse
+ * renvoyée ne contient que l'identifiant `cs_…`.
+ */
+export interface CheckoutSessionInput {
+  amount: number;
+  currency: string;
+  country?: string;
+  reference?: string;
+  description?: string;
+  customer?: { email?: string; phone?: string };
+  merchantName?: string;
+  /** Logo https hébergé sur un domaine déclaré de l'application. */
+  merchantLogo?: string;
+  /** Doit appartenir aux domaines déclarés de l'application. */
+  returnUrl?: string;
+  /** 5 à 60 minutes (30 par défaut). */
+  expiresInMinutes?: number;
+}
+
+export interface CheckoutSession {
+  id: string;
+  url: string;
+  expiresAt: string;
+  environment: string;
+}
+
+export interface WebhookEvent<T = any> {
+  event: string;
+  created: number;
+  data: T;
+}
+
 export class MoneyPulse {
   readonly apiKey: string;
   readonly environment: Environment;
   readonly baseUrl: string;
   readonly timeoutMs: number;
   readonly maxRetries: number;
+  readonly retryDelayMs: number;
 
+  checkoutSessions: CheckoutSessionsResource;
   payments: PaymentsResource;
   payouts: PayoutsResource;
   methods: MethodsResource;
@@ -142,12 +202,20 @@ export class MoneyPulse {
   webhooks: WebhooksHelper;
 
   constructor(cfg: MoneyPulseConfig) {
-    if (!cfg.apiKey) throw new AuthenticationError('apiKey is required');
+    if (!cfg || !cfg.apiKey) throw new AuthenticationError('apiKey is required');
+    // La clé publique (mp_…_pk_…) ne sert qu'à la page de paiement ; l'API la refuse sur
+    // toutes les autres routes. On le dit tout de suite plutôt qu'au premier appel.
+    if (/^mp_(live|test)_pk_/.test(cfg.apiKey)) {
+      throw new AuthenticationError('This client needs your SECRET key (mp_live_sk_… or mp_test_sk_…). The public key is only for the hosted checkout page.', undefined, 'secret_key_required');
+    }
     this.apiKey = cfg.apiKey;
     this.environment = cfg.environment ?? (cfg.apiKey.startsWith('mp_live_') ? 'production' : 'sandbox');
-    this.baseUrl = cfg.baseUrl ?? 'https://api.money-pulse.org/api/v1';
+    this.baseUrl = assertSafeBaseUrl(cfg.baseUrl ?? 'https://api.money-pulse.org/api/v1');
     this.timeoutMs = cfg.timeoutMs ?? 15_000;
-    this.maxRetries = cfg.maxRetries ?? 3;
+    this.maxRetries = Math.max(0, cfg.maxRetries ?? 3);
+    this.retryDelayMs = Math.max(0, cfg.retryDelayMs ?? 2_000);
+
+    this.checkoutSessions = new CheckoutSessionsResource(this);
 
     this.payments = new PaymentsResource(this);
     this.payouts = new PayoutsResource(this);
@@ -172,51 +240,75 @@ export class MoneyPulse {
         if (v !== undefined && v !== null) url.searchParams.set(k, String(v));
       }
     }
+    const verb = method.toUpperCase();
+    // Une écriture n'est relancée automatiquement que si elle porte une clé d'idempotence :
+    // sinon une 2e tentative après une coupure peut créer un 2e remboursement, un 2e client…
+    const retryable = verb === 'GET' || verb === 'HEAD' || !!idempotencyKey;
+    const maxAttempts = retryable ? this.maxRetries : 0;
 
-    let lastErr: unknown;
-    for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      'X-Api-Key': this.apiKey,
+      'X-SDK': `@moneypulse/node@${SDK_VERSION}`,
+      'User-Agent': `@moneypulse/node/${SDK_VERSION}`,
+    };
+    if (idempotencyKey) headers['Idempotency-Key'] = idempotencyKey;
+
+    let lastErr: MoneyPulseError | undefined;
+    for (let attempt = 0; attempt <= maxAttempts; attempt++) {
+      if (attempt > 0) await sleep(backoff(attempt - 1, this.retryDelayMs));
+      let res: Response;
       try {
-        const headers: Record<string, string> = {
-          'Content-Type': 'application/json',
-          'X-Api-Key': this.apiKey,
-          'X-SDK': '@moneypulse/node@2.1.0',
-          'User-Agent': '@moneypulse/node/2.1.0',
-        };
-        if (idempotencyKey) headers['Idempotency-Key'] = idempotencyKey;
-
-        const res = await fetch(url, {
-          method,
+        res = await fetch(url, {
+          method: verb,
           headers,
-          body: body ? JSON.stringify(body) : undefined,
+          body: body !== undefined ? JSON.stringify(body) : undefined,
           signal: AbortSignal.timeout(this.timeoutMs),
+          // Jamais de redirection : l'en-tête X-Api-Key partirait vers l'hôte de destination.
+          redirect: 'error',
         });
-
-        const text = await res.text();
-        const json = text ? safeJson(text) : null;
-
-        if (!res.ok) {
-          const msg = (json && (json.error || json.message)) || `HTTP ${res.status}`;
-          if (res.status === 401) throw new AuthenticationError(msg, json);
-          if (res.status === 400) throw new ValidationError(msg, json);
-          if (res.status === 429) throw new RateLimitError(msg, json);
-          if (res.status >= 500 && attempt < this.maxRetries) {
-            await sleep(backoff(attempt));
-            continue;
-          }
-          throw new MoneyPulseError(msg, res.status, json?.code, json);
-        }
-
-        return (json?.data ?? json) as T;
       } catch (err) {
-        lastErr = err;
-        if (err instanceof MoneyPulseError && err.status && err.status < 500) throw err;
-        if (attempt < this.maxRetries) {
-          await sleep(backoff(attempt));
-          continue;
-        }
+        const name = (err as any)?.name;
+        lastErr = new NetworkError(name === 'TimeoutError' ? `Request timed out after ${this.timeoutMs} ms` : 'Network error while calling Money-Pulse');
+        continue;
       }
+
+      const text = await res.text().catch(() => '');
+      const json = text ? safeJson(text) : null;
+
+      if (res.ok) {
+        if (text && json === null) throw new MoneyPulseError('Invalid JSON response from Money-Pulse', res.status, 'invalid_response');
+        return (json?.data ?? json) as T;
+      }
+
+      const msg = errorMessage(json) || `HTTP ${res.status}`;
+      const code: string | undefined = json?.errorCode ?? json?.code ?? (typeof json?.error === 'object' ? json.error?.code : undefined);
+      if (res.status >= 500) {
+        lastErr = new MoneyPulseError(msg, res.status, code ?? (json === null ? 'invalid_response' : 'server_error'), json);
+        continue;
+      }
+      if (res.status === 401) throw new AuthenticationError(msg, json, code ?? 'authentication_error');
+      if (res.status === 403) throw new PermissionError(msg, code, json);
+      if (res.status === 400) throw new ValidationError(msg, json, code);
+      if (res.status === 429) throw new RateLimitError(msg, json);
+      throw new MoneyPulseError(msg, res.status, code, json);
     }
-    throw lastErr instanceof Error ? new NetworkError(lastErr.message, lastErr) : new NetworkError('Request failed');
+    throw lastErr ?? new NetworkError('Request failed');
+  }
+}
+
+class CheckoutSessionsResource {
+  constructor(private mp: MoneyPulse) {}
+
+  /**
+   * Crée une session de paiement hébergée (clé secrète, serveur uniquement).
+   * Redirigez l'acheteur vers `session.url`, ou passez `session.id` à
+   * `MoneyPulseCheckout.open({ sessionId })` de @money-pulse/checkout.
+   * Pas de nouvelle tentative automatique : en cas d'échec, créez une nouvelle session.
+   */
+  create(input: CheckoutSessionInput) {
+    return this.mp.request<CheckoutSession>('POST', '/checkout-sessions', input);
   }
 }
 
@@ -249,6 +341,10 @@ class PayoutsResource {
   }
   list(query?: { page?: number; limit?: number; status?: string }) {
     return this.mp.request('GET', '/payouts', undefined, query);
+  }
+  /** Statut d'un virement par son identifiant (GET /payouts/:id/status). */
+  retrieve(payoutId: string) {
+    return this.mp.request('GET', `/payouts/${encodeURIComponent(payoutId)}/status`);
   }
   balance() {
     return this.mp.request('GET', '/payouts/balance');
@@ -295,8 +391,19 @@ class RefundsResource {
   list() {
     return this.mp.request('GET', '/refunds');
   }
-  create(input: { transactionId: string; amount?: number; reason?: string }) {
-    return this.mp.request('POST', '/refunds', input);
+  get(id: string) {
+    return this.mp.request('GET', `/refunds/${encodeURIComponent(id)}`);
+  }
+  /**
+   * Rembourse tout ou partie d'une transaction. Jamais relancé automatiquement
+   * (l'API n'a pas d'idempotence sur cette route) : vérifiez avec `list()`
+   * avant de réessayer après une erreur réseau.
+   */
+  create(input: RefundCreateInput) {
+    const { transactionId, paymentId, ...rest } = input;
+    const id = paymentId ?? transactionId;
+    if (!id) throw new ValidationError('paymentId is required');
+    return this.mp.request('POST', '/refunds', { paymentId: id, ...rest });
   }
 }
 
@@ -369,27 +476,55 @@ class BillingResource {
 
 export class WebhooksHelper {
   /**
-   * Verify a Money-Pulse outgoing webhook signature.
-   * Header: X-MoneyPulse-Signature (hex sha256(secret, rawBody)).
+   * Vérifie la signature d'un webhook Money-Pulse.
+   * En-tête : X-MoneyPulse-Signature = hex HMAC-SHA256(secret, corps brut).
+   * Passez le corps BRUT reçu (Buffer ou chaîne), jamais un objet re-sérialisé.
+   * Conseil : ignorez une livraison déjà traitée (en-tête X-MoneyPulse-Delivery-Id).
    */
-  verifySignature(rawBody: string | Buffer, signatureHeader: string, secret: string): boolean {
-    const computed = crypto.createHmac('sha256', secret).update(rawBody).digest('hex');
-    try {
-      return crypto.timingSafeEqual(Buffer.from(computed, 'hex'), Buffer.from(signatureHeader, 'hex'));
-    } catch {
-      return false;
+  verifySignature(rawBody: string | Buffer | Uint8Array, signatureHeader: string | string[] | undefined | null, secret: string): boolean {
+    if (!secret || !signatureHeader) return false;
+    const header = Array.isArray(signatureHeader) ? signatureHeader[0] : signatureHeader;
+    if (typeof header !== 'string' || !/^[0-9a-f]{64}$/i.test(header.trim())) return false;
+    const computed = crypto.createHmac('sha256', secret).update(rawBody).digest();
+    return crypto.timingSafeEqual(computed, Buffer.from(header.trim(), 'hex'));
+  }
+
+  /** Vérifie la signature puis renvoie l'événement décodé ; lève MoneyPulseError (code invalid_signature) sinon. */
+  constructEvent<T = any>(rawBody: string | Buffer | Uint8Array, signatureHeader: string | string[] | undefined | null, secret: string): WebhookEvent<T> {
+    if (!this.verifySignature(rawBody, signatureHeader, secret)) {
+      throw new MoneyPulseError('Invalid webhook signature', 400, 'invalid_signature');
     }
+    const text = typeof rawBody === 'string' ? rawBody : Buffer.from(rawBody).toString('utf8');
+    const event = safeJson(text);
+    if (!event || typeof event !== 'object') throw new MoneyPulseError('Invalid webhook payload', 400, 'invalid_payload');
+    return event as WebhookEvent<T>;
   }
 }
 
+function assertSafeBaseUrl(raw: string): string {
+  let u: URL;
+  try { u = new URL(raw); } catch { throw new MoneyPulseError('baseUrl is not a valid URL', undefined, 'invalid_base_url'); }
+  const local = u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname === '::1' || u.hostname === '[::1]';
+  if (u.protocol !== 'https:' && !(u.protocol === 'http:' && local)) {
+    throw new MoneyPulseError('baseUrl must use https (http is only allowed for localhost)', undefined, 'invalid_base_url');
+  }
+  return raw;
+}
+function errorMessage(json: any): string | undefined {
+  if (!json || typeof json !== 'object') return undefined;
+  if (typeof json.error === 'string') return json.error;
+  if (json.error && typeof json.error.message === 'string') return json.error.message;
+  if (typeof json.message === 'string') return json.message;
+  return undefined;
+}
 function safeJson(t: string): any {
   try { return JSON.parse(t); } catch { return null; }
 }
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
-function backoff(attempt: number): number {
-  return Math.min(2_000 * Math.pow(2, attempt), 10_000);
+function backoff(attempt: number, base: number): number {
+  return Math.min(base * Math.pow(2, attempt), 10_000);
 }
 
 export default MoneyPulse;

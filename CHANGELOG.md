@@ -2,6 +2,17 @@
 
 Format : [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/), versions : [SemVer](https://semver.org/lang/fr/).
 
+## 2.2.1 — 2026-12-10
+
+Corrections après relecture de la 2.2.0 (jamais publiée seule : publiez directement la 2.2.1). Aucune méthode retirée.
+
+### Corrigé
+- Une coupure ou un délai dépassé **pendant la lecture de la réponse** est une `NetworkError` (relancée pour une lecture ou une écriture avec clé d'idempotence). Avant, la promesse se résolvait avec `null`, comme un succès.
+- Un succès au corps vide rejette avec `invalid_response` au lieu de renvoyer `null`.
+- Un identifiant vide, `.` ou `..` est refusé (`ValidationError`) sans appel : `URL()` retire ces segments et l'appel visait une autre route.
+- `refunds.create()` sans `paymentId` renvoie une promesse rejetée (avant : exception immédiate, que `.catch()` ne recevait pas).
+- `RateLimitError` (429) garde le code renvoyé par l'API (`errorCode`), `rate_limited` seulement à défaut.
+
 ## 2.2.0 — 2026-12-10
 
 Aucune méthode retirée, aucune signature cassée. La 2.1.0 n'a jamais été publiée : son contenu est inclus ici.

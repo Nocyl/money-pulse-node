@@ -1,6 +1,6 @@
 {
   "name": "@moneypulse/node",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "description": "Official Money-Pulse SDK for Node.js / TypeScript",
   "license": "MIT",
   "type": "module",

@@ -140,3 +140,42 @@ test('webhooks : signature vérifiée à temps constant, événement décodé', 
   assert.equal(mp.webhooks.constructEvent(Buffer.from(body), sig, 'whsec').data.transactionId, 'tx_1');
   assert.throws(() => mp.webhooks.constructEvent(body, 'bad', 'whsec'), (e) => e.code === 'invalid_signature');
 });
+
+const brokenBody = () => () => new Response(new ReadableStream({ start(c) { c.error(new Error('socket hang up')); } }), { status: 200, headers: { 'content-type': 'application/json' } });
+
+test('coupure pendant la lecture du corps : lecture relancée, jamais un succès vide', async () => {
+  replies.push(brokenBody(), reply(200, { success: true, data: { status: 'completed' } }));
+  const r = await client().payments.getStatus('tx_1');
+  assert.equal(r.status, 'completed');
+  assert.equal(calls.length, 2);
+});
+
+test('coupure pendant la lecture du corps d\'un remboursement : NetworkError, pas de 2e envoi', async () => {
+  replies.push(brokenBody());
+  await assert.rejects(client().refunds.create({ paymentId: 'tx_1', amount: 100 }), (e) => e instanceof NetworkError);
+  assert.equal(calls.length, 1);
+});
+
+test('réponse 200 vide : invalid_response (pas null)', async () => {
+  replies.push(reply(200, ''));
+  await assert.rejects(client({ maxRetries: 0 }).payouts.retrieve('po_1'), (e) => e instanceof MoneyPulseError && e.code === 'invalid_response');
+});
+
+test('remboursement sans paymentId : promesse rejetée (pas d\'exception synchrone)', async () => {
+  let p;
+  assert.doesNotThrow(() => { p = client().refunds.create({ amount: 100 }); });
+  await assert.rejects(p, (e) => e instanceof MoneyPulseError && e.code === 'validation_error');
+  assert.equal(calls.length, 0);
+});
+
+test('429 : le code renvoyé par l\'API est conservé', async () => {
+  replies.push(reply(429, { success: false, error: 'Quota', errorCode: 'quota_exceeded' }));
+  await assert.rejects(client().payments.getStatus('tx_1'), (e) => e.status === 429 && e.code === 'quota_exceeded' && e.name === 'RateLimitError');
+});
+
+test('identifiant « . » ou « .. » refusé (l\'adresse viserait une autre route)', async () => {
+  for (const bad of ['.', '..', '']) {
+    await assert.rejects(client().customers.get(bad), (e) => e instanceof MoneyPulseError && e.code === 'validation_error', JSON.stringify(bad));
+  }
+  assert.equal(calls.length, 0);
+});

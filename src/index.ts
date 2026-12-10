@@ -10,7 +10,7 @@
  */
 import * as crypto from 'node:crypto';
 
-export const SDK_VERSION = '2.2.0';
+export const SDK_VERSION = '2.2.1';
 
 export type Environment = 'sandbox' | 'production';
 
@@ -46,7 +46,7 @@ export class ValidationError extends MoneyPulseError {
 }
 
 export class RateLimitError extends MoneyPulseError {
-  constructor(m: string, r?: unknown) { super(m, 429, 'rate_limited', r); this.name = 'RateLimitError'; }
+  constructor(m: string, r?: unknown, code?: string) { super(m, 429, code ?? 'rate_limited', r); this.name = 'RateLimitError'; }
 }
 
 export class PermissionError extends MoneyPulseError {
@@ -234,6 +234,10 @@ export class MoneyPulse {
     query?: Record<string, unknown>,
     idempotencyKey?: string
   ): Promise<T> {
+    // Un identifiant vide, « . » ou « .. » ferait viser une autre route : URL() retire ces segments.
+    if (path.split('/').slice(1).some((s) => s === '' || s === '.' || s === '..')) {
+      throw new ValidationError('Invalid identifier in request path');
+    }
     const url = new URL(this.baseUrl.replace(/\/+$/, '') + path);
     if (query) {
       for (const [k, v] of Object.entries(query)) {
@@ -274,11 +278,21 @@ export class MoneyPulse {
         continue;
       }
 
-      const text = await res.text().catch(() => '');
+      // Une coupure ou le délai dépassé PENDANT la lecture du corps est une erreur réseau :
+      // relancée si la requête peut l'être, jamais transformée en succès vide.
+      let text: string;
+      try {
+        text = await res.text();
+      } catch (err) {
+        const name = (err as any)?.name;
+        lastErr = new NetworkError(name === 'TimeoutError' ? `Request timed out after ${this.timeoutMs} ms` : 'Network error while reading the Money-Pulse response');
+        continue;
+      }
       const json = text ? safeJson(text) : null;
 
       if (res.ok) {
-        if (text && json === null) throw new MoneyPulseError('Invalid JSON response from Money-Pulse', res.status, 'invalid_response');
+        // Corps vide ou non JSON sur un succès : la ressource attendue est absente.
+        if (json === null) throw new MoneyPulseError('Invalid JSON response from Money-Pulse', res.status, 'invalid_response');
         return (json?.data ?? json) as T;
       }
 
@@ -291,7 +305,7 @@ export class MoneyPulse {
       if (res.status === 401) throw new AuthenticationError(msg, json, code ?? 'authentication_error');
       if (res.status === 403) throw new PermissionError(msg, code, json);
       if (res.status === 400) throw new ValidationError(msg, json, code);
-      if (res.status === 429) throw new RateLimitError(msg, json);
+      if (res.status === 429) throw new RateLimitError(msg, json, code);
       throw new MoneyPulseError(msg, res.status, code, json);
     }
     throw lastErr ?? new NetworkError('Request failed');
@@ -399,7 +413,7 @@ class RefundsResource {
    * (l'API n'a pas d'idempotence sur cette route) : vérifiez avec `list()`
    * avant de réessayer après une erreur réseau.
    */
-  create(input: RefundCreateInput) {
+  async create(input: RefundCreateInput) {
     const { transactionId, paymentId, ...rest } = input;
     const id = paymentId ?? transactionId;
     if (!id) throw new ValidationError('paymentId is required');
